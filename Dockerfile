@@ -12,7 +12,8 @@ WORKDIR /app
 COPY --from=builder /install /usr/local
 COPY api ./api
 COPY web ./web
-RUN useradd --create-home app
+# logs/ must be writable by the non-root user, or the services can't start (request logs go there)
+RUN useradd --create-home app && mkdir /app/logs && chown app /app/logs
 USER app
 EXPOSE 8000
 # Database credentials are never baked in; pass them at run time:

@@ -31,3 +31,13 @@ graphify-out/
 .roo/
 .trae/
 .streamlit/
+
+# CDN replica / Terraform
+reports/cdn/
+infra/.terraform/
+infra/*.tfstate*
+infra/terraform.tfvars
+infra/tfplan
+
+# live request logs: private, never committed
+logs/

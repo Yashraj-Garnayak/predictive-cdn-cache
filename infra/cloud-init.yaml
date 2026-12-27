@@ -1,0 +1,12 @@
+#cloud-config
+# Runs once, on the VM's first boot.
+package_update: true
+packages:
+  - docker.io
+  - docker-compose-v2
+  - git
+  - make
+runcmd:
+  - systemctl enable --now docker
+  - usermod -aG docker azureuser
+  - sudo -u azureuser git clone ${repo_url} /home/azureuser/predictive-cdn-cache
