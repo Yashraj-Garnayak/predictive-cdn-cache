@@ -1,61 +1,145 @@
 # Predictive CDN Cache
 
-Simulates regional CDN edge caches (Frankfurt, Mumbai, Virginia) and compares classic
-policies (LRU, LFU) with ML-driven predictive pre-caching (Predictive, Hybrid).
+Machine-learning–driven pre-caching for CDN edge servers, evaluated on real Meta CDN traffic and
+deployed as a small containerised CDN with infrastructure as code.
 
-New here? Read [How it works](docs/HOW_IT_WORKS.md).
+The project compares classic cache eviction policies (LRU, LFU) with policies that use an hourly
+popularity forecast to pre-load content (Predictive, Hybrid). It consists of three parts:
 
-```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
-python -m pytest -q
+| Component | Purpose | Location |
+|---|---|---|
+| **Simulator** | Replays request logs against each policy and reports hit rates | `src/pcache/` |
+| **Dashboard** | FastAPI back end and live web UI for a running simulation | `api/`, `web/` |
+| **CDN replica** | Origin and edge-cache services, a replay client and post-deploy verification | `src/pcache/cdn/` |
 
-# Compare policies on synthetic traffic
-pcache simulate --generate --capacity 200
+## Key result
 
-# Real traffic: Wikipedia hourly pageviews (de -> Frankfurt, hi -> Mumbai, en -> Virginia)
-python scripts/prepare_wikipedia.py --hours 48          # ~40 MB per hour downloaded
-pcache simulate --data data/wiki_requests.csv --capacity 200
+Hit rate in percent on real Meta CDN traffic, cache size 200, held-out hours 96–192
+(source: [`reports/baseline.csv`](reports/baseline.csv)):
 
-# Charts (PNG) + metrics.csv
-pcache report --generate --capacity 200 --out reports/synthetic
-pcache report --data data/wiki_requests.csv --capacity 200 --out reports/wikipedia
+| Cluster | LRU | LFU | Predictive | Hybrid | precision@10 |
+|---|---|---|---|---|---|
+| eag | 80.97 | 69.13 | 80.98 | 81.18 | 0.39 |
+| nha | 50.53 | 21.42 | 50.55 | 50.93 | 0.32 |
+| prn | 67.42 | 56.54 | 67.43 | 67.80 | 0.41 |
 
-# Live dashboard: FastAPI + web page at http://localhost:8000
-uvicorn api.main:app --port 8000
+**On real CDN traffic, recency dominates and prediction adds little.** What gets
+requested next is mostly what was requested a moment ago, so plain LRU is hard to beat. LFU
+loses badly because it hoards objects that were popular days ago. Predictive stays within
+0.02 points of LRU: the items the model can see coming are already in the LRU cache. Hybrid
+(10% of the slots reserved for model picks) is ahead of LRU by 0.2-0.4 points in every
+cluster at cache size 200 (0.20-0.47 across three seeds). The model gets about 3 to 4 of its
+top 10 right (precision@10 0.32-0.41). Other cache sizes, the seed runs and a newer
+classifier that was not adopted are in
+[How it works](docs/HOW_IT_WORKS.md#7-results-and-the-honest-finding).
+
+## Architecture
+
+```
+                      ┌──────────────── Docker host (Azure VM, Terraform) ────────────────┐
+  replay client ──────┼─► edge-lru :8081 ──────────┐                                       │
+  (real traffic,      │                            ├──► origin :8090  (dummy objects,      │
+   post-deploy check) ┼─► edge-predictive :8082 ───┘                   simulated latency)  │
+                      │        ▲                                                           │
+  hourly forecast ────┼────────┘ POST /prefetch                                            │
+                      │                                                                    │
+  browser ────────────┼─► dashboard :8000 ──► PostgreSQL / CSV                             │
+                      └────────────────────────────────────────────────────────────────────┘
 ```
 
-The dashboard reads PostgreSQL (table `requests_hourly`) when `PGHOST` is set, using `PGPORT`,
-`PGDATABASE`, `PGUSER`, `PGPASSWORD` and `PGSSLMODE` (see `.env.example`; load them with
-`set -a; source .env; set +a`). Otherwise it reads the CSV in `PCACHE_CSV`
-(default `data/requests_hourly.csv`; one row per request, or hourly counts with a `requests` column).
-Only the selected region is loaded. Titles come from `PCACHE_TITLES` or the matching `*_titles.csv`.
+All services run from a single multi-stage Docker image; each service only changes its start
+command. Details: [docs/CDN_REPLICA.md](docs/CDN_REPLICA.md).
 
-API: `GET /api/health`, `GET /api/regions`, `POST /api/simulate/start` (`{"region", "capacity", "speed"}`),
-`POST /api/simulate/pause`, `POST /api/simulate/reset`, and the WebSocket `/ws/live`, which sends the full
-state on connect and on every start/pause/reset, then one message per simulated hour. There is one shared
-simulation, so every open page shows the same run.
+## Quick start
 
-Docker (credentials are passed at run time, never built in):
+Requirements: Python 3.10+, Docker, `make`.
+
+```bash
+make install        # virtual environment + project with dev tools
+make lint           # static checks (ruff)
+make test           # unit tests, JUnit report in reports/junit.xml
+```
+
+Run the dashboard:
 
 ```bash
 docker build -t pcache .
-docker run --env-file .env -p 8000:8000 pcache                  # PostgreSQL
-docker run -v "$PWD/data:/app/data:ro" -p 8000:8000 pcache      # local CSV
+docker run --rm --env-file .env -p 8000:8000 pcache                  # PostgreSQL
+docker run --rm -v "$PWD/data:/app/data:ro" -p 8000:8000 pcache      # local CSV
 ```
 
-**Policies.** LRU and LFU are the classic baselines. *Predictive* is an LRU cache that each
-hour also loads the model's top predicted items, skipping those it already holds. *Hybrid*
-is an LRU cache plus a reserved share (default 10% of capacity) for the model's top predicted
-items that the LRU part does not hold. The model (gradient boosting) uses each item's requests
-1, 2, 3, 6 and 24 hours ago, its growth, its 6-hour mean and the hour of day.
+Run the CDN replica locally and verify it:
 
-The page (`web/`: `index.html`, `style.css`, `app.js`, `bubbles.js`, plain JavaScript + D3) shows four
-metric cards, the live hit-rate chart, trending videos as draggable Liquid Glass bubbles and the
-predicted-vs-actual top 10 with trend tags. `api/content.py` shapes the data it shows.
+```bash
+make cdn-local      # origin :8090, LRU edge :8081, predictive edge :8082
+make smoke          # health checks (second terminal)
+make replay         # replays real traffic; exits non-zero if an edge misbehaves
+```
 
-The first half of the hours trains the popularity model (warm-up); all hit rates and
-prediction metrics are measured on the second, held-out half.
+Reproduce the simulation results:
+
+```bash
+pcache simulate --generate --capacity 200                          # synthetic traffic
+pcache simulate --data data/cachemon_requests.csv --capacity 200   # Meta CDN traces (see Datasets)
+pcache report --data data/cachemon_requests.csv --capacity 200 --out reports/cachemon
+```
+
+`make help` lists every target, including the Azure targets (`infra-plan`, `infra-up`,
+`infra-stop`, `infra-down`).
+
+## Configuration
+
+Settings are read from environment variables; copy `.env.example` to `.env` (git- and
+docker-ignored). Credentials are passed at run time and never built into the image.
+
+| Variable | Used by | Default |
+|---|---|---|
+| `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE` | dashboard, replay | unset → CSV mode |
+| `PCACHE_CSV` | dashboard, replay | `data/requests_hourly.csv` |
+| `PCACHE_TITLES` | dashboard, origin | `data/cachemon_titles.csv` |
+| `CACHE_POLICY`, `CACHE_CAPACITY` | edge | `LRU`, `200` |
+| `ORIGIN_URL` | edge | `http://localhost:8090` |
+| `ORIGIN_REGION`, `ORIGIN_SCALE`, `ORIGIN_DELAY_MS` | origin | `CDN-edge-eag`, `1000`, `20` |
+| `LOG_DIR` | origin, edge, replay | `logs` |
+
+Every request to the origin and edges is written to `logs/<service>.log` (rotated at 10 MB).
+
+## Policies and model
+
+- **LRU / LFU**: classic baselines.
+- **Predictive**: LRU that also loads the model's top predicted items each hour.
+- **Hybrid**: LRU plus a reserved share (default 10% of capacity) for predicted items the LRU part does not hold.
+
+The forecast is a gradient-boosting regressor on each item's requests 1, 2, 3, 6 and 24 hours
+earlier, its growth, its 6-hour mean and the hour of day. The first half of the hours trains the
+model; all metrics are measured on the second, held-out half.
+
+## Project structure
+
+```
+api/              FastAPI back end (REST + WebSocket)
+web/              dashboard front end (HTML, CSS, JavaScript, D3)
+src/pcache/       policies, features, model, simulator, data sources, reports, CLI
+src/pcache/cdn/   origin and edge services, replay client, request logging
+infra/            Terraform: Azure VM, network, firewall, auto-shutdown
+scripts/          dataset preparation and experiments
+tests/            unit and integration tests (pytest)
+docs/             architecture, operations and design documentation
+Dockerfile        multi-stage image for all services
+Makefile          build, test, run and infrastructure commands
+```
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [How it works](docs/HOW_IT_WORKS.md) | The method, the data and the full results |
+| [CDN replica](docs/CDN_REPLICA.md) | Services, request flow and verification |
+| [Runbook](docs/RUNBOOK.md) | Deploying and operating the Azure environment |
+| [Design decisions](docs/DECISIONS.md) | Decisions, reasons and alternatives considered |
+| [Dashboard guide](docs/DASHBOARD_GUIDE.md) | Using the web dashboard |
+| [Data sources](docs/data-sources.md) | Adding a new traffic source |
+| [Changelog](CHANGELOG.md) | Notable changes by date |
 
 ## Datasets
 
@@ -95,25 +179,9 @@ Files are streamed (never fully decompressed, ~46 GB uncompressed). On an 8 GB M
 preparing takes ~15 min (~3.8 GB peak), giving 57M requests (1.2 GB CSV); `simulate` takes
 ~9 min and `report` ~6 min (~3 GB peak each).
 
-Results (hit rate %, capacity 200, held-out hours 96-192; from `reports/baseline.csv`):
+## Credits
 
-| Cluster | LRU | LFU | Predictive | Hybrid | precision@10 |
-|---|---|---|---|---|---|
-| eag | 80.97 | 69.13 | 80.98 | 81.18 | 0.39 |
-| nha | 50.53 | 21.42 | 50.55 | 50.93 | 0.32 |
-| prn | 67.42 | 56.54 | 67.43 | 67.80 | 0.41 |
-
-**Finding: on real CDN traffic, recency wins and prediction adds little.** What gets
-requested next is mostly what was requested a moment ago, so plain LRU is hard to beat. LFU
-loses badly because it hoards objects that were popular days ago. Predictive stays within
-0.02 points of LRU: the items the model can see coming are already in the LRU cache. Hybrid
-(10% of the slots reserved for model picks) is ahead of LRU by 0.2-0.4 points in every
-cluster at cache size 200 (0.20-0.47 across three seeds). The model gets about 3 to 4 of its
-top 10 right (precision@10 0.32-0.41). Other cache sizes, the seed runs and a newer
-classifier that was not adopted are in
-[How it works](docs/HOW_IT_WORKS.md#7-results-and-the-honest-finding).
-
-**Source and credit:** [cacheMon/cache_dataset](https://github.com/cacheMon/cache_dataset),
+[cacheMon/cache_dataset](https://github.com/cacheMon/cache_dataset),
 Meta CDN traces originally released via [CacheLib](https://cachelib.org/docs/Cache_Library_User_Guides/Cachebench_FB_HW_eval/),
 licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Changes made: only
 `timestamp`, `cacheKey`, `objectSize`, `responseSize` and `cdn_content_type_id` are used,

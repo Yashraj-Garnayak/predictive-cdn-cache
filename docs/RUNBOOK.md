@@ -1,24 +1,78 @@
-# Runbook: the Azure VM
+# Runbook: Azure environment
 
-**Cost:** one B2s VM in polandcentral costs about €35 a month if it runs nonstop. It switches itself off at 23:00 every night, and `make infra-stop` stops it any time. While it's off you only pay for the disk and the IP, roughly €5 a month. Your budget alert is set at €10.
+Operating procedures for the single-VM deployment defined in `infra/`.
 
-## First time
-1. `brew install terraform azure-cli`, then `az login`.
-2. `cp infra/terraform.tfvars.example infra/terraform.tfvars`, then fill in your subscription ID (`az account show --query id -o tsv`) and your IP (`curl -s ifconfig.me`).
-3. If you have no SSH key yet: `ssh-keygen -t ed25519`.
-4. Run `make infra-up`. It shows the plan and asks before it creates anything.
-5. Wait about 3 minutes for first boot (Docker gets installed and the repo cloned), then run `make infra-copy-data`.
-6. Run `make infra-ssh`, then on the VM: `cd predictive-cdn-cache`, `cp .env.example .env` (fill it in), and `docker compose up -d --build`.
-7. From your Mac: `make smoke HOST=<vm ip>`. Jenkins is at `http://<vm ip>:8080`.
+## Overview
 
-## Every day
-- Start: `make infra-start`. Stop: `make infra-stop`.
-- If your home IP changes, update `my_ip` in `terraform.tfvars` and run `make infra-up` again. Only the firewall rule changes.
+| Item | Value |
+|---|---|
+| Resources | Resource group, virtual network, public IP, network security group, one Ubuntu 24.04 VM |
+| Size and region | `Standard_B2s` (2 vCPU, 4 GB) in `polandcentral` (configurable) |
+| Access | Inbound ports 22, 8000, 8080, 8081 and 8082, from one allow-listed IPv4 address only; SSH key authentication |
+| Cost control | Automatic shutdown daily at 23:00 (W. Europe time); `make infra-stop` deallocates on demand |
+| Estimated cost | About €35 per month if running continuously; about €5 per month while deallocated (disk and IP) |
 
-## When something breaks
-- **Edges return 502:** the origin is down. Check `docker compose ps` and `docker compose logs origin`.
-- **The replay says "FAIL ... differs":** the edge service and the in-memory policy disagree. That's a real bug. Roll back by redeploying the last good image tag.
-- **A credential leaked:** rotate the token on Docker Hub, update `.env` on the VM, then restart Jenkins. casc.yaml reads it again on start.
+## Prerequisites
 
-## Tear down
-`make infra-down` deletes everything Terraform created. Your code and data stay on your Mac.
+- Terraform 1.6 or later and the Azure CLI (`brew install terraform azure-cli`)
+- An authenticated Azure session (`az login`)
+- An SSH key pair (`ssh-keygen -t ed25519`)
+
+## Provisioning
+
+1. Create the variables file:
+   ```bash
+   cp infra/terraform.tfvars.example infra/terraform.tfvars
+   ```
+   Set `subscription_id` (`az account show --query id -o tsv`) and `my_ip` (`curl -s ifconfig.me`).
+2. Review and apply the plan. The command asks for confirmation before applying:
+   ```bash
+   make infra-up
+   ```
+3. Wait about three minutes for first boot. cloud-init installs Docker and clones the repository.
+4. Copy the datasets, which are not under version control:
+   ```bash
+   make infra-copy-data
+   ```
+5. Configure and start the services on the VM:
+   ```bash
+   make infra-ssh
+   cd predictive-cdn-cache && cp .env.example .env   # then set the values
+   docker compose up -d --build
+   ```
+6. Verify from the workstation:
+   ```bash
+   make smoke HOST=<public-ip>
+   ```
+
+## Daily operation
+
+| Task | Command |
+|---|---|
+| Start the VM | `make infra-start` |
+| Stop and deallocate the VM | `make infra-stop` |
+| Open a shell on the VM | `make infra-ssh` |
+| Allow a new client IP | Update `my_ip` in `infra/terraform.tfvars`, then `make infra-up` (only the firewall rules change) |
+
+## Troubleshooting
+
+| Symptom | Likely cause | Action |
+|---|---|---|
+| Edges return HTTP 502 | Origin is down | `docker compose ps`, `docker compose logs origin`, restart the service |
+| Replay reports `FAIL ... differs` | The edge service no longer matches the validated policy | Treat as a defect; redeploy the last known good image tag |
+| Origin serves only 1 KB objects | Size table not found (`/health` shows `"objects": 0`) | Check the data mount and that `ORIGIN_REGION` matches the replay `--region` |
+| Connection timeouts from the workstation | Client IP changed | Update `my_ip` and run `make infra-up` |
+
+## Credential rotation
+
+1. Revoke and reissue the credential at its provider (for example, the Docker Hub access token).
+2. Update `.env` on the VM.
+3. Restart the affected services: `docker compose up -d`.
+
+## Decommissioning
+
+```bash
+make infra-down
+```
+
+This removes every resource created by Terraform. Source code and datasets are unaffected.

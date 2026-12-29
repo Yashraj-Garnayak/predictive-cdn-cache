@@ -51,3 +51,4 @@ reports/*
 !reports/baseline.csv
 !reports/before_after.csv
 !reports/noise.csv
+docs/BUILD_LOG.md
