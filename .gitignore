@@ -41,3 +41,13 @@ infra/tfplan
 
 # live request logs: private, never committed
 logs/
+
+# Repo clean-up 2026-12-29: keep only what's needed to build, run and understand the project
+*.save
+docs/mycode/
+docs/MY_FILES_TODO.md
+# experiment outputs stay local; keep only the result tables the README and docs cite
+reports/*
+!reports/baseline.csv
+!reports/before_after.csv
+!reports/noise.csv
