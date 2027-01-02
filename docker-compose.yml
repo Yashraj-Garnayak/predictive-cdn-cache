@@ -1,8 +1,73 @@
+# Starts the whole project from ONE image (built from the Dockerfile).
+# Every service uses the same image; only the start command and settings differ.
+#
+#   docker compose up -d --build     start everything in the background
+#   docker compose ps                status (origin should say "healthy")
+#   docker compose logs -f edge-lru  follow one service's output
+#   docker compose down              stop and remove the containers
+
+name: pcache                       # fixed project name, wherever Compose is run from
+
 services:
+
+  # Dashboard: web UI + simulation API on http://localhost:8000
   app:
     build: .
-    env_file: .env
+    env_file: .env                 # database settings (PG*); without PGHOST it uses the CSV in ./data
     ports:
       - "8000:8000"
     volumes:
-      - ./data:/app/data:ro   # CSV fallback when PGHOST is not set
+      - ${DATA_DIR:-./data}:/app/data:ro
+    restart: unless-stopped
+
+  # Origin ("the warehouse"): holds every object, answers slowly on purpose
+  origin:
+    build: .
+    command: ["uvicorn", "pcache.cdn.origin:app", "--host", "0.0.0.0", "--port", "8090"]
+    environment:
+      PCACHE_TITLES: /app/data/cachemon_titles.csv   # object sizes
+      ORIGIN_REGION: CDN-edge-eag                    # must match the replay's --region
+    volumes:
+      - ${DATA_DIR:-./data}:/app/data:ro
+      - ./logs:/app/logs                             # request log on your Mac: logs/origin.log
+    # no "ports": only the edges talk to the origin, over Compose's private network
+    healthcheck:                   # python instead of curl: the slim image has no curl
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8090/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # Edge cache 1 ("a shop near users"): plain LRU
+  edge-lru:
+    build: .
+    command: ["uvicorn", "pcache.cdn.edge:app", "--host", "0.0.0.0", "--port", "8081"]
+    environment:
+      CACHE_POLICY: LRU
+      CACHE_CAPACITY: 200
+      ORIGIN_URL: http://origin:8090   # "origin" = the service name above (Compose DNS)
+    ports:
+      - "8081:8081"
+    volumes:
+      - ./logs:/app/logs               # logs/edge-LRU.log
+    depends_on:
+      origin:
+        condition: service_healthy     # start only once the origin answers
+    restart: unless-stopped
+
+  # Edge cache 2: LRU + the model's hourly predictions
+  edge-predictive:
+    build: .
+    command: ["uvicorn", "pcache.cdn.edge:app", "--host", "0.0.0.0", "--port", "8082"]
+    environment:
+      CACHE_POLICY: Predictive
+      CACHE_CAPACITY: 200
+      ORIGIN_URL: http://origin:8090
+    ports:
+      - "8082:8082"
+    volumes:
+      - ./logs:/app/logs               # logs/edge-Predictive.log
+    depends_on:
+      origin:
+        condition: service_healthy
+    restart: unless-stopped
